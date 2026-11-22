@@ -196,8 +196,11 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
-    GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+    // only whole sequences or a prefix [0, p1) are copied: the recurrent state ignores the range (the caller restores it
+    // from a checkpoint), and a shared cell holds a single pool grouping, so a prefix must end on a pool boundary
+    // [TAG_KV_FORK] (llama_memory_seq_cp_align)
+    const uint32_t kpool = get_kpool();
+    GGML_ASSERT(p0 <= 0 && (p1 < 0 || !mem_idx || kpool <= 1 || p1 % kpool == 0) && "seq_cp: prefix must end on a pool boundary");
 
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 

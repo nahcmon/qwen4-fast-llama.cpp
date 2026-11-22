@@ -837,6 +837,14 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Returns the number of cells in use in the main (non-SWA) attention cache, -1 if unknown
+    // cells shared by several sequences (llama_memory_seq_cp) count once [TAG_KV_FORK]
+    LLAMA_API int32_t llama_memory_n_cells_used(llama_memory_t mem);
+
+    // A shared prompt prefix copied between sequences (llama_memory_seq_cp [0, p1)) must end at a multiple of this
+    // (qwen4exp: the indexer pool size, so no pool is shared half-filled); 1 = any position [TAG_KV_FORK]
+    LLAMA_API int32_t llama_memory_seq_cp_align(llama_memory_t mem);
+
     // Returns the largest position present in the memory for the specified sequence
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
     // Return -1 if the sequence is empty

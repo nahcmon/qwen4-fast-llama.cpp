@@ -1266,6 +1266,14 @@ uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
 
+uint32_t llama_kv_cache::get_used() const {
+    uint32_t res = 0;
+    for (const auto & cells : v_cells) {
+        res += cells.get_used();
+    }
+    return res;
+}
+
 bool llama_kv_cache::get_has_shift() const {
     bool result = false;
 

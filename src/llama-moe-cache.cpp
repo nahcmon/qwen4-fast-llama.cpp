@@ -911,7 +911,13 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        // only small batches (decode, a few parallel chats): a big prompt batch reuses each uploaded expert for many tokens,
+        // so uploading beats computing on the CPU there (LLAMA_MOE_CACHE_CPU_MAX_TOKENS, default 64)
+        static const int64_t cpu_max_tokens = [] {
+            const char * env = getenv("LLAMA_MOE_CACHE_CPU_MAX_TOKENS");
+            return env != nullptr ? (int64_t) atoll(env) : (int64_t) 64;
+        }();
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots && n_tokens <= cpu_max_tokens ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;

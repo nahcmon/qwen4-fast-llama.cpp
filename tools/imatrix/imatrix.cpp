@@ -11,6 +11,8 @@
 #include <climits>
 #include <clocale>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -617,6 +619,51 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
         m_ids.resize(ggml_nbytes(ids));
         ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
+
+        static const char * dump_dir = std::getenv("IMAT_DUMP_DIR");
+        if (dump_dir && (
+                wname.find(".ffn_gate_exps.weight") != std::string::npos ||
+                wname.find(".ffn_up_exps.weight")   != std::string::npos ||
+                wname.find(".ffn_down_exps.weight") != std::string::npos)) {
+            static const char * dump_stride = std::getenv("IMAT_DUMP_EVERY");
+            static const int64_t every = dump_stride ? std::max<int64_t>(1, std::strtoll(dump_stride, nullptr, 10)) : 1;
+            GGML_ASSERT(src1->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+            const int64_t n_tokens = src1->ne[2];
+            const int64_t n_rows = src1->ne[1];
+            const int64_t n_cols = src1->ne[0];
+            GGML_ASSERT(n_rows == 1 || n_rows == n_ids);
+            const int64_t sampled = n_tokens == 0 ? 0 : 1 + (n_tokens - 1) / every;
+            if (sampled > 0) {
+                // A frame holds [tokens, top-k, rows per token, columns], then IDs, then fp16 rows.
+                const int32_t header[] = {
+                    (int32_t) sampled, (int32_t) n_ids, (int32_t) n_rows, (int32_t) n_cols,
+                };
+                std::vector<int32_t> routes(sampled * n_ids);
+                std::vector<ggml_fp16_t> rows(sampled * n_rows * n_cols);
+                int64_t pos = 0;
+                for (int64_t token = 0; token < n_tokens; token += every, ++pos) {
+                    for (int64_t slot = 0; slot < n_ids; ++slot) {
+                        memcpy(&routes[pos * n_ids + slot],
+                               m_ids.data() + token * ids->nb[1] + slot * ids->nb[0], sizeof(int32_t));
+                    }
+                    for (int64_t row = 0; row < n_rows; ++row) {
+                        const float * x = (const float *) (data + token * src1->nb[2] + row * src1->nb[1]);
+                        ggml_fp32_to_fp16_row(x, rows.data() + (pos * n_rows + row) * n_cols, n_cols);
+                    }
+                }
+                const std::string path = std::string(dump_dir) + "/" + wname + ".act";
+                FILE * file = std::fopen(path.c_str(), "ab");
+                if (!file) {
+                    GGML_ABORT("cannot open activation dump %s", path.c_str());
+                }
+                const bool ok = std::fwrite(header, sizeof(int32_t), 4, file) == 4 &&
+                    std::fwrite(routes.data(), sizeof(int32_t), routes.size(), file) == routes.size() &&
+                    std::fwrite(rows.data(), sizeof(ggml_fp16_t), rows.size(), file) == rows.size();
+                if (std::fclose(file) != 0 || !ok) {
+                    GGML_ABORT("cannot write activation dump %s", path.c_str());
+                }
+            }
+        }
 
         auto & e = m_stats[wname];
 

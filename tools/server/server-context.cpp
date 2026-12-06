@@ -4812,6 +4812,25 @@ private:
                     static const bool ckpt_end = [] { const char * e = getenv("LLAMA_SERVER_CKPT_END"); return e && atoi(e) != 0; }(); // default off, =1 enables
                     const bool do_checkpoint_any = do_checkpoint;
 
+                    // [TAG_KV_FORK] keep a forkable snapshot at the end of a long system prompt (rounded down to the
+                    // shared-prefix boundary), so other chats with the same system prompt start from it
+                    int32_t system_prefix_end = -1;
+                    if (do_checkpoint && params_base.n_ctx_checkpoints >= 2 && params_base.kv_unified &&
+                            slots.size() > 1 && kv_fork_min() > 0 && kv_fork_plain(slot) && !ctx_dft && !input_tokens.has_media() &&
+                            slot.task->params.cache_prompt && !slot.task->is_stateless() && !spans.spans.empty() &&
+                            spans.spans.front().role == COMMON_CHAT_ROLE_SYSTEM) {
+                        const auto first_non_system = std::find_if(spans.spans.begin(), spans.spans.end(), [](const auto & span) {
+                            return span.role != COMMON_CHAT_ROLE_SYSTEM;
+                        });
+                        if (first_non_system != spans.spans.end() && first_non_system->role == COMMON_CHAT_ROLE_USER) {
+                            const int32_t align = std::max<int32_t>(1, llama_memory_seq_cp_align(llama_get_memory(ctx_tgt)));
+                            const int32_t p = (int32_t) first_non_system->pos / align * align;
+                            if (p >= kv_fork_min()) {
+                                system_prefix_end = p;
+                            }
+                        }
+                    }
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
@@ -4855,6 +4874,10 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        if (slot.prompt.n_tokens() == system_prefix_end) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -4935,6 +4958,9 @@ private:
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
 
+                    const bool checkpoint_system_prefix = n_tokens_start == system_prefix_end &&
+                        n_tokens_start > slot.stats.n_prompt_cached && pos_max == n_tokens_start - 1;
+
                     // nothing to checkpoint yet
                     // TODO: is this check needed?
                     if (do_checkpoint && pos_min < 0) {
@@ -4959,7 +4985,7 @@ private:
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
-                    if (do_checkpoint) {
+                    if (do_checkpoint || checkpoint_system_prefix) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
                 }

@@ -9,6 +9,7 @@
 #   .\run-qwen4.ps1 -Ctx 65536         # different context size (default 36864)
 #   .\run-qwen4.ps1 -Parallel 2        # how many requests run at the same time (default: Fast 8, Quality 4)
 #   .\run-qwen4.ps1 -Mode Quality -Vision   # image input (mmproj-F16.gguf, Quality mode only)
+#   .\run-qwen4.ps1 -Mode Quality -Vision -ImageTokens 2048   # more detail per image (default 1024; more needs more VRAM)
 #   .\run-qwen4.ps1 -Foreground        # run in this window (Ctrl+C to stop) instead of the background
 #   .\run-qwen4.ps1 -ModelDir D:\models -Engine C:\llama\llama-server.exe   # other locations
 #
@@ -21,6 +22,10 @@
 #
 # Notes:
 #  - The context is ONE pool shared by all parallel requests (-kvu): any single request can use all of it.
+#  - Requests that start with the same text (e.g. agents/subagents sharing a long system prompt) share it in the
+#    cache: it is stored once and not processed again (LLAMA_KV_FORK=0 turns this off).
+#  - Reasoning: the web UI's selector (Off / low / high / xhigh) and the API's reasoning_effort both work;
+#    "off" (or enable_thinking=false) answers directly. Default sampling is Qwen's: temp 0.6, top-p 0.95, top-k 20.
 #  - Quality mode keeps the experts in system RAM and a 4.5 GB cache of the most used experts on the GPU.
 #    It needs the model on an SSD and ~25 GB of free RAM for the file cache. The first prompts after a start are
 #    slower (a long paste ~300-700 tok/s) while the experts they use are read from disk; after a few requests a
@@ -36,6 +41,7 @@ param(
     [int]$Ctx = 36864,
     [int]$Parallel = 0,
     [switch]$Vision,
+    [int]$ImageTokens = 1024,
     [switch]$Foreground,
     [int]$Port = 8080,
     [int]$CacheRam = 0,
@@ -80,9 +86,10 @@ $model = Join-Path $ModelDir "Qwen4-35B-A3B-$Mode-00001-of-00002.gguf"
 $common = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', "$Parallel",
             '-ctk', 'q8_0', '-ctv', 'q8_0', '-lzm', 'on', '-ot', 'per_layer_token_embd=CPU',
             '--cache-ram', "$CacheRam", '--ctx-checkpoints', '2', '--alias', 'qwen4-35b-a3b',
+            '--temp', '0.6', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0', '-bs',
             '--host', $(if ($LocalOnly) { '127.0.0.1' } else { '0.0.0.0' }), '--port', "$Port")
 if ($Parallel -gt 1) { $common += '-kvu' }   # one shared KV cache for all chats
-if ($Vision) { $common += @('--mmproj', (Join-Path $ModelDir "mmproj-F16.gguf")) }
+if ($Vision) { $common += @('--mmproj', (Join-Path $ModelDir "mmproj-F16.gguf"), '--image-max-tokens', "$ImageTokens") }
 
 if ($Mode -eq 'Fast') {
     # Unsloth UD-IQ1_M (10.8 GB) fully on the GPU; the token table comes from Q8_0 and stays in RAM

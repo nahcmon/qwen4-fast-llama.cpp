@@ -713,7 +713,10 @@ struct server_slot {
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+            // nor of requests with cache_prompt=false: with a unified KV cache (-kvu) their cells stay in use and every
+            // other chat's attention then spans them (a finished 96k request cut a 3k chat's decode from ~75 to 36 tok/s)
+            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME ||
+                    !task->params.cache_prompt) {
                 prompt_clear();
             }
 

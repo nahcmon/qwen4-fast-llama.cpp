@@ -895,6 +895,18 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        // [TAG_CUDA_GRAPH_MAX] GGML_CUDA_GRAPH_MAX=N: keep at most N captured graphs (least recently used evicted);
+        // each instantiated graph holds device memory, and shape-keyed graphs multiply them
+        static const int graph_max = [] { const char * e = getenv("GGML_CUDA_GRAPH_MAX"); return e ? atoi(e) : 4; }(); // default 4, 0 = unlimited
+        while (graph_max > 0 && (int) cuda_graphs.size() >= graph_max) {
+            auto lru = cuda_graphs.begin();
+            for (auto jt = cuda_graphs.begin(); jt != cuda_graphs.end(); ++jt) {
+                if (jt->second->last_used_time < lru->second->last_used_time) {
+                    lru = jt;
+                }
+            }
+            cuda_graphs.erase(lru);
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -3129,8 +3141,28 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// [TAG_CUDA_GRAPH_SHAPE_KEY] GGML_CUDA_GRAPH_SHAPE_KEY=1: one CUDA graph per graph shape (node count, tokens), so a
+// short prompt batch and the decode step keep separate captured graphs instead of resetting each other's warmup
+static bool ggml_cuda_graph_shape_key() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_SHAPE_KEY", 1) != 0; // default on, =0 disables
+    return enabled;
+}
+
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    if (!ggml_cuda_graph_shape_key()) {
+        return cgraph->nodes[0];
+    }
+    uint64_t k = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    k ^= (uint64_t) cgraph->n_nodes * 0x9E3779B97F4A7C15ull;
+    k ^= (uint64_t) cgraph->nodes[0]->ne[1] * 0xC2B2AE3D27D4EB4Full;
+    return (const void *) (uintptr_t) k;
+}
+
+// [TAG_CUDA_GRAPH_EAGER] GGML_CUDA_GRAPH_EAGER=1: capture on the first call of a shape instead of after two warmup
+// calls (a prompt batch of a new size runs only once, so the warmup never completes for it)
+static bool ggml_cuda_graph_eager() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_EAGER", 1) != 0; // default on, =0 disables
+    return enabled;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -3548,7 +3580,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
+            if (ggml_cuda_graph_eager()) {
+                graph->warmup_complete = true;
+                use_cuda_graph = true;
+                cuda_graph_update_required = properties_changed || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;

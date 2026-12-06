@@ -1652,12 +1652,16 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
+    // an explicit "off" from the request: enable_thinking=false or reasoning_effort "none"/"off"
+    bool reasoning_off_requested = enable_thinking_kwarg == "false";
+
     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
+            reasoning_off_requested = true;
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
                 inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
@@ -1688,6 +1692,27 @@ json oaicompat_chat_params_parse(
                                json_value(body, "thinking_budget_tokens", -1));
         if (reasoning_budget == -1) {
             reasoning_budget = opt.reasoning_budget;
+        }
+        // reasoning off: a template that cannot switch reasoning off still lets the model open a thinking block (with
+        // tools the parser cannot open the answer block for it), so ban the token that opens one. a budget of 0 does
+        // not work: the model opens a new thinking block after every forced end
+        const std::string & think_tag = out_session.thinking_start_tag();
+        if (reasoning_off_requested && !think_tag.empty()) {
+            const auto think_toks = common_tokenize(vocab, think_tag, false, true);
+            if (think_toks.size() == 1) {
+                json bias = json::array();
+                if (body.contains("logit_bias") && body.at("logit_bias").is_array()) {
+                    bias = body.at("logit_bias");
+                } else if (body.contains("logit_bias") && body.at("logit_bias").is_object()) {
+                    for (const auto & el : body.at("logit_bias").items()) {
+                        char * end;
+                        const long tok = strtol(el.key().c_str(), &end, 10);
+                        bias.push_back(json::array({ *end == 0 ? json(tok) : json(el.key()), el.value() }));
+                    }
+                }
+                bias.push_back(json::array({ think_toks[0], false }));
+                llama_params["logit_bias"] = bias;
+            }
         }
 
         if (!out_session.thinking_end_tags().empty()) {

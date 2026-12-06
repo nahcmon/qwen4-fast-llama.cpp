@@ -1564,8 +1564,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
                     llama_memory_clear(llama_get_memory(lctx), false);
                     common_batch warm_batch = common_batch_get_one(lctx, warm_tokens.data(), n_tokens);
                     if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, warm_batch.get()) != 0) {
-                        COM_WRN("%s: short-prompt warmup stopped at %d tokens
-", __func__, n_tokens);
+                        COM_WRN("%s: short-prompt warmup stopped at %d tokens\n", __func__, n_tokens);
                         break;
                     }
                 }

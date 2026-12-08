@@ -6,6 +6,7 @@
 #   .\run-qwen4.ps1                    # asks for the mode
 #   .\run-qwen4.ps1 -Mode Quality      # Q4-level quality (top-1 93.3 % vs Q8), experts in system RAM, ~45-50 tok/s
 #   .\run-qwen4.ps1 -Mode Fast         # whole model in VRAM, ~110 tok/s, lower quality (top-1 ~83 % vs Q8)
+#   .\run-qwen4.ps1 -Mode Fast -Draft # + DFlash2 drafter: +30-35 % decode, same output quality (4 chats instead of 8)
 #   .\run-qwen4.ps1 -Ctx 65536         # different context size (default 36864)
 #   .\run-qwen4.ps1 -Parallel 2        # how many requests run at the same time (default: Fast 8, Quality 4)
 #   .\run-qwen4.ps1 -Mode Quality -Vision   # image input (mmproj-F16.gguf, Quality mode only)
@@ -18,6 +19,7 @@
 #   Fast:    Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf  (unsloth/Qwen4-35B-A3B-GGUF, folder UD-IQ1_M)
 #   both:    Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf      (unsloth/Qwen4-35B-A3B-GGUF, folder Q8_0: the Q8 token table)
 #   vision:  mmproj-F16.gguf                             (unsloth/Qwen4-35B-A3B-GGUF)
+#   -Draft:  Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf             (nahcmon/Qwen4-35B-A3B-fast-GGUF)
 # On first start the launcher hard-links them to Qwen4-35B-A3B-<Mode>-0000N-of-00002.gguf (no extra disk space).
 #
 # Notes:
@@ -41,6 +43,7 @@ param(
     [int]$Ctx = 36864,
     [int]$Parallel = 0,
     [switch]$Vision,
+    [switch]$Draft,
     [int]$ImageTokens = 1024,
     [switch]$Foreground,
     [int]$Port = 8080,
@@ -63,10 +66,14 @@ if (-not $Mode) {
     Write-Host "Qwen4-35B-A3B - pick a mode:"
     Write-Host "  1) Quality  top-1 93.3 % vs Q8, KLD 0.065 | 45-50 tok/s, prefill ~1,500-1,700 tok/s (warm) | experts in RAM, 4 chats"
     Write-Host "  2) Fast     top-1 82.6 % vs Q8, KLD 0.41  | ~110 tok/s, prefill ~1,650-1,850 tok/s | all in VRAM, 8 chats"
+    Write-Host "  3) Fast + DFlash2 drafter, same output as Fast | ~160 tok/s, ~130 after a 28k prompt | all in VRAM, 4 chats"
     $pick = Read-Host "Mode [1]"
-    $Mode = if ($pick -eq '2') { 'Fast' } else { 'Quality' }
+    $Mode = if ($pick -eq '2' -or $pick -eq '3') { 'Fast' } else { 'Quality' }
+    if ($pick -eq '3') { $Draft = $true }
 }
-if ($Parallel -le 0) { $Parallel = if ($Mode -eq 'Fast') { 8 } else { 4 } }
+if ($Draft -and $Mode -ne 'Fast') { Write-Host "-Draft is only tested in Fast mode so far." -ForegroundColor Red; exit 1 }
+# the drafter needs ~300 MB of VRAM: with it, 4 chats fit at 36k context (8 would spill into shared memory)
+if ($Parallel -le 0) { $Parallel = if ($Mode -eq 'Fast') { if ($Draft) { 4 } else { 8 } } else { 4 } }
 
 if ($Vision -and $Mode -eq 'Fast') { Write-Host "-Vision needs Quality mode (Fast mode has no VRAM left for the image encoder)." -ForegroundColor Red; exit 1 }
 
@@ -89,6 +96,14 @@ $common = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off',
             '--temp', '0.6', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0', '-bs',
             '--host', $(if ($LocalOnly) { '127.0.0.1' } else { '0.0.0.0' }), '--port', "$Port")
 if ($Parallel -gt 1) { $common += '-kvu' }   # one shared KV cache for all chats
+if ($Draft) {
+    $drafter = Join-Path $ModelDir "Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf"
+    if (-not (Test-Path $drafter)) { Write-Host "Missing file: $drafter (see the file list at the top of this script)" -ForegroundColor Red; exit 1 }
+    # DFlash2 drafts from the target's hidden states; 3 tokens per step is fastest at Qwen's sampling temperatures
+    $common += @('-md', $drafter, '--spec-type', 'draft-dflash2', '--spec-draft-n-max', '3', '--spec-draft-n-min', '1',
+                 '-ngld', '99', '-ctkd', 'bf16', '-ctvd', 'bf16', '--spec-draft-n-ubatch', '256',
+                 '--spec-draft-sampling', 'probabilistic', '--spec-draft-p-min', '0.0')
+}
 if ($Vision) { $common += @('--mmproj', (Join-Path $ModelDir "mmproj-F16.gguf"), '--image-max-tokens', "$ImageTokens") }
 
 if ($Mode -eq 'Fast') {
@@ -107,7 +122,7 @@ if ($Foreground) { & $exe @args2; exit $LASTEXITCODE }
 $p = Start-Process -FilePath $exe -ArgumentList $args2 -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
 $p.Id | Set-Content $pidFile
-Write-Host "Starting Qwen4-35B-A3B $Mode ($Ctx context, $Parallel parallel, PID $($p.Id))..." -NoNewline
+Write-Host "Starting Qwen4-35B-A3B $Mode$(if ($Draft) { ' + DFlash2' }) ($Ctx context, $Parallel parallel, PID $($p.Id))..." -NoNewline
 while ($true) {
     if ($p.HasExited) { Write-Host " FAILED. See $logFile.err" -ForegroundColor Red; Remove-Item $pidFile -Force; exit 1 }
     try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2).status -eq 'ok') { break } } catch {}

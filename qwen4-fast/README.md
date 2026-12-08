@@ -6,6 +6,7 @@ on one 12 GB NVIDIA GPU in two modes:
 - **Quality**: our GPTQ quant ([nahcmon/Qwen4-35B-A3B-fast-GGUF](https://huggingface.co/nahcmon/Qwen4-35B-A3B-fast-GGUF)),
   lower KLD than Unsloth's UD-Q4_K_XL, experts in system RAM with a GPU cache of the most used ones. ~50 tok/s.
 - **Fast**: Unsloth's UD-IQ1_M fully in VRAM with the full-precision (Q8) token table. ~110 tok/s, 8 chats at 354 tok/s total.
+- **Fast + DFlash2** (`-Draft`): Fast plus a 286 MB speculative drafter. Same output, ~160 tok/s, 4 chats.
 
 Both use a 36k context shared by all chats, q8_0 KV cache, and an OpenAI-compatible server with web UI on your LAN.
 
@@ -23,6 +24,19 @@ long prompts are 6.4k and 28.8k tokens.
 | 8 chats at once, total | - | 89.8 tok/s | **354.0 tok/s** |
 | quality: KLD vs Q8_0 / top-1 | 0.0812 / 92.72 % | **0.0647 / 93.28 %** | 0.4134 / 82.56 % |
 | VRAM | 11.2 GB (rest in RAM) | 9.6-11.4 GB | 11.1-11.4 GB |
+
+Fast + DFlash2 (`-Draft`, same bench, 36k context, 4 chats; baseline = Fast with the same settings, measured
+back to back):
+
+| | Fast | Fast + DFlash2 |
+|---|---:|---:|
+| decode, short prompt | 121.7 tok/s | **159.4 tok/s** |
+| decode after a 28.8k prompt | 97.5 tok/s | **131.9 tok/s** |
+| prefill 28.8k tokens | 1,837 tok/s | 1,765 tok/s |
+| VRAM (peak) | 11.4 GB | 12.0 GB |
+
+The drafter predicts 3 tokens per step and the model checks them in one batch; tokens are still sampled from the
+model's own distribution, so the output quality is the same as Fast.
 
 Quality prefill: the model plus its token table (~47 GB) is larger than 32 GB of RAM, so the first long prompt after a
 start reads experts from disk (643 tok/s for a 25.7k prompt); after that it runs at 1,500-1,700 tok/s (5 different
@@ -91,7 +105,14 @@ the experts in RAM, or a ~10 GB model fully on the GPU. Hence two modes.
 7. **Server settings.** q8_0 KV cache (`-ctk q8_0 -ctv q8_0`), `-fa on`, `--fit off -ngl 99`, `--cache-ram 0` (no RAM
    prompt cache), `--ctx-checkpoints 2` (the GDN layers keep a recurrent state that the server snapshots per chat; the
    default of 32 grows RAM), `-kvu` (one KV pool for all chats), `-t 2` for Fast (GPU-bound), `-t 6` for Quality.
-8. **Tested and not used.** Qwen4's built-in MTP draft head: 1 chat 110.8 to 115.8 tok/s (67 % accepted) at 8k context,
+8. **DFlash2 speculative decoding** (Fast mode, `-Draft`). The drafter
+   ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 5 layers) reads hidden
+   states from 5 layers of the main model. In Qwen4 those must be taken at the attention input after the
+   hyper-connection mix, not from the residual stream: the engine now does that when the drafter GGUF says
+   `dflash.target.feature_source=attn_mix`. Drafting 3 tokens per step was fastest at temperature 1.0 (2: 152, 3: 155-163,
+   5: 149, 7: 130 tok/s). Q5_K_M instead of Q8_0 saves 145 MB, which keeps a 28.8k prompt from spilling into shared
+   GPU memory (Q8_0: prefill 980 tok/s); 4 chats instead of 8 for the same reason. Decode +31 % short, +35 % after 28.8k.
+9. **Tested and not used.** Qwen4's built-in MTP draft head: 1 chat 110.8 to 115.8 tok/s (67 % accepted) at 8k context,
    but it needs another 0.67 GB of VRAM, which Fast mode does not have at 36k context. The looped-layer adapter: 1.3 % lower perplexity at Q8, none
    at 1-2 bits.
 
@@ -114,6 +135,7 @@ Download into the `qwen4-fast` folder (or any folder, then pass `-ModelDir`), ke
 | `Qwen4-35B-A3B-Quality-00001-of-00002.gguf` (25.1 GB) | [nahcmon/Qwen4-35B-A3B-fast-GGUF](https://huggingface.co/nahcmon/Qwen4-35B-A3B-fast-GGUF) | Quality |
 | `UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf` (10.8 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | Fast |
 | `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` (21.8 GB, the Q8 token table) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | both |
+| `Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf` (0.29 GB) | [nahcmon/Qwen4-35B-A3B-fast-GGUF](https://huggingface.co/nahcmon/Qwen4-35B-A3B-fast-GGUF) | `-Draft` |
 | `mmproj-F16.gguf` (0.9 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `-Vision` |
 
 ~~~powershell
@@ -123,7 +145,7 @@ Download into the `qwen4-fast` folder (or any folder, then pass `-ModelDir`), ke
 
 Without `-Mode` the launcher asks. On the first start of a mode it hard-links the files to the split names llama.cpp
 expects (`Qwen4-35B-A3B-<Mode>-0000N-of-00002.gguf`, no extra disk space). Options: `-Mode Fast|Quality`, `-Ctx`,
-`-Parallel` (default 8 Fast, 4 Quality), `-Vision` (Quality only), `-Foreground`, `-Port`, `-LocalOnly`, `-CacheRam`,
+`-Parallel` (default 8 Fast, 4 Fast + `-Draft`, 4 Quality), `-Draft` (Fast only), `-Vision` (Quality only), `-Foreground`, `-Port`, `-LocalOnly`, `-CacheRam`,
 `-ModelDir`, `-Engine`. The server listens on the whole LAN without a password unless you pass `-LocalOnly`; the API
 model name is `qwen4-35b-a3b`.
 

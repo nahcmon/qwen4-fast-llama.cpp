@@ -1114,9 +1114,26 @@ protected:
             }
         }
 
-        // turn on extraction of the target layers' input embeddings
+        char feature_source[32] = {};
+        const bool has_feature_source = llama_model_meta_val_str(
+                model_dft, "dflash.target.feature_source", feature_source, sizeof(feature_source)) >= 0;
+        if (has_feature_source && (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                                   std::strcmp(feature_source, "attn_mix") != 0)) {
+            throw std::runtime_error("Unsupported DFlash target feature source");
+        }
+
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            const uint32_t lid = (uint32_t) target_layer_ids[k];
+            if (has_feature_source) {
+                if (!llama_set_embeddings_layer_inp_attn_mix(ctx_tgt, lid)) {
+                    throw std::runtime_error("DFlash2 attention-mix capture requires Qwen4-Exp trunk layers");
+                }
+            } else {
+                llama_set_embeddings_layer_inp(ctx_tgt, lid, true);
+            }
+        }
+        if (has_feature_source) {
+            LOG_INF("%s: DFlash target feature source: %s\n", __func__, feature_source);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order

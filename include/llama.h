@@ -1209,6 +1209,9 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // Capture the Qwen4-Exp attention input after its learned HC mix. Returns false if unsupported.
+    LLAMA_API bool llama_set_embeddings_layer_inp_attn_mix(struct llama_context * ctx, uint32_t lid);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 

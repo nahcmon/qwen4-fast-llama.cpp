@@ -1,5 +1,5 @@
-> **qwen4-fast**: this branch runs Qwen4-35B-A3B on one 12 GB GPU: Quality mode (KLD 0.065 vs Q8, lower than
-> Unsloth's UD-Q4_K_XL, ~50 tok/s, 9x faster long prefill) and Fast mode (~110 tok/s, 8 chats at 354 tok/s).
+> **qwen4-fast**: this branch runs Qwen4-35B-A3B on one 12 GB GPU in three modes: Fast + DFlash2 (~160 tok/s),
+> Fast (~125 tok/s, 8 chats) and Quality (KLD 0.065 vs Q8, lower than Unsloth's UD-Q4_K_XL, ~60 tok/s, vision).
 > Results, how it was made, build and run: **[qwen4-fast/README.md](qwen4-fast/README.md)**.
 
 # llama.cpp

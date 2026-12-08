@@ -4,9 +4,9 @@
 # Stop it with .\stop-qwen4.ps1
 #
 #   .\run-qwen4.ps1                    # asks for the mode
-#   .\run-qwen4.ps1 -Mode Quality      # Q4-level quality (top-1 93.3 % vs Q8), experts in system RAM, ~45-50 tok/s
-#   .\run-qwen4.ps1 -Mode Fast         # whole model in VRAM, ~110 tok/s, lower quality (top-1 ~83 % vs Q8)
-#   .\run-qwen4.ps1 -Mode Fast -Draft # + DFlash2 drafter: +30-35 % decode, same output quality (4 chats instead of 8)
+#   .\run-qwen4.ps1 -Mode FastDraft    # Fast + DFlash2 drafter: ~160 tok/s, same output as Fast, 4 chats
+#   .\run-qwen4.ps1 -Mode Fast         # whole model in VRAM, ~125 tok/s, lower quality (top-1 ~83 % vs Q8), 8 chats
+#   .\run-qwen4.ps1 -Mode Quality      # Q4-level quality (top-1 93.3 % vs Q8), experts in system RAM, ~60 tok/s
 #   .\run-qwen4.ps1 -Ctx 65536         # different context size (default 36864)
 #   .\run-qwen4.ps1 -Parallel 2        # how many requests run at the same time (default: Fast 8, Quality 4)
 #   .\run-qwen4.ps1 -Mode Quality -Vision   # image input (mmproj-F16.gguf, Quality mode only)
@@ -19,7 +19,7 @@
 #   Fast:    Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf  (unsloth/Qwen4-35B-A3B-GGUF, folder UD-IQ1_M)
 #   both:    Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf      (unsloth/Qwen4-35B-A3B-GGUF, folder Q8_0: the Q8 token table)
 #   vision:  mmproj-F16.gguf                             (unsloth/Qwen4-35B-A3B-GGUF)
-#   -Draft:  Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf             (nahcmon/Qwen4-35B-A3B-fast-GGUF)
+#   FastDraft: Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf          (nahcmon/Qwen4-35B-A3B-fast-GGUF)
 # On first start the launcher hard-links them to Qwen4-35B-A3B-<Mode>-0000N-of-00002.gguf (no extra disk space).
 #
 # Notes:
@@ -39,7 +39,7 @@
 #    untrusted networks. If other devices can't connect, allow llama-server.exe in the Windows Firewall prompt.
 #  - The model name for API clients is "qwen4-35b-a3b". Log file: qwen4-server.log next to this script.
 param(
-    [ValidateSet('', 'Fast', 'Quality')][string]$Mode = '',
+    [ValidateSet('', 'FastDraft', 'Fast', 'Quality')][string]$Mode = '',
     [int]$Ctx = 36864,
     [int]$Parallel = 0,
     [switch]$Vision,
@@ -64,13 +64,13 @@ if (Test-Path $pidFile) {
 
 if (-not $Mode) {
     Write-Host "Qwen4-35B-A3B - pick a mode:"
-    Write-Host "  1) Quality  top-1 93.3 % vs Q8, KLD 0.065 | 45-50 tok/s, prefill ~1,500-1,700 tok/s (warm) | experts in RAM, 4 chats"
-    Write-Host "  2) Fast     top-1 82.6 % vs Q8, KLD 0.41  | ~110 tok/s, prefill ~1,650-1,850 tok/s | all in VRAM, 8 chats"
-    Write-Host "  3) Fast + DFlash2 drafter, same output as Fast | ~160 tok/s, ~130 after a 28k prompt | all in VRAM, 4 chats"
+    Write-Host "  1) Fast + DFlash2  same output as Fast          | ~160 tok/s, ~130 after a 28k prompt, prefill ~1,870-2,320 tok/s | all in VRAM, 4 chats"
+    Write-Host "  2) Fast            top-1 82.6 % vs Q8, KLD 0.41  | ~125 tok/s, ~100 after a 28k prompt, prefill ~2,000-2,400 tok/s | all in VRAM, 8 chats"
+    Write-Host "  3) Quality         top-1 93.3 % vs Q8, KLD 0.065 | ~60 tok/s, prefill ~1,000-1,650 tok/s (warm) | experts in RAM, 4 chats, vision"
     $pick = Read-Host "Mode [1]"
-    $Mode = if ($pick -eq '2' -or $pick -eq '3') { 'Fast' } else { 'Quality' }
-    if ($pick -eq '3') { $Draft = $true }
+    $Mode = switch ($pick) { '2' { 'Fast' } '3' { 'Quality' } default { 'FastDraft' } }
 }
+if ($Mode -eq 'FastDraft') { $Mode = 'Fast'; $Draft = $true }   # -Mode Fast -Draft still works too
 if ($Draft -and $Mode -ne 'Fast') { Write-Host "-Draft is only tested in Fast mode so far." -ForegroundColor Red; exit 1 }
 # the drafter needs ~300 MB of VRAM: with it, 4 chats fit at 36k context (8 would spill into shared memory)
 if ($Parallel -le 0) { $Parallel = if ($Mode -eq 'Fast') { if ($Draft) { 4 } else { 8 } } else { 4 } }

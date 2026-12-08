@@ -896,7 +896,10 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
         // [TAG_CUDA_GRAPH_MAX] GGML_CUDA_GRAPH_MAX=N: keep at most N captured graphs (least recently used evicted);
-        // each instantiated graph holds device memory, and shape-keyed graphs multiply them
+        // each instantiated graph holds device memory, and shape-keyed graphs multiply them.
+        // Graphs used in the last second are never evicted: a split graph (experts in host memory, MoE cache) runs
+        // ~40 pieces per token, each its own graph, and evicting them recaptured every piece on every token
+        // (Qwen4 Quality decode 56.7 -> 30.7 tok/s with the plain cap of 4).
         static const int graph_max = [] { const char * e = getenv("GGML_CUDA_GRAPH_MAX"); return e ? atoi(e) : 4; }(); // default 4, 0 = unlimited
         while (graph_max > 0 && (int) cuda_graphs.size() >= graph_max) {
             auto lru = cuda_graphs.begin();
@@ -904,6 +907,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
                 if (jt->second->last_used_time < lru->second->last_used_time) {
                     lru = jt;
                 }
+            }
+            if (time_now - lru->second->last_used_time < 1'000'000) {
+                break; // every cached graph is part of the current step pattern
             }
             cuda_graphs.erase(lru);
         }

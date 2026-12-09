@@ -109,7 +109,7 @@ if ($Draft) {
     $drafter = Join-Path $ModelDir "Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf"
     if (-not (Test-Path $drafter)) { Write-Host "Missing file: $drafter (see the file list at the top of this script)" -ForegroundColor Red; exit 1 }
     # DFlash2 drafts from the target's hidden states; 3 tokens per step is fastest at Qwen's sampling temperatures
-    $common += @('-md', $drafter, '--spec-type', 'draft-dflash2', '--spec-draft-n-max', '3', '--spec-draft-n-min', '1',
+    $common += @('-md', $drafter, '--spec-type', $(if ($env:QWEN4_SPEC_TYPE) { $env:QWEN4_SPEC_TYPE } else { 'draft-dflash2' }), '--spec-draft-n-max', '3', '--spec-draft-n-min', '1',
                  '-ngld', '99', '-ctkd', 'bf16', '-ctvd', 'bf16', '--spec-draft-n-ubatch', $(if ($env:QWEN4_DRAFT_UB) { $env:QWEN4_DRAFT_UB } else { '64' }),
                  '--spec-draft-sampling', 'probabilistic', '--spec-draft-p-min', '0.0')
 }

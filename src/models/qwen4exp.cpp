@@ -382,10 +382,19 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        // both lo and inject use 1/hc. Scaling each view separately (same values) lets the CUDA backend fuse
+        // SCALE+SILU here and SCALE+SIGMOID+SCALE+HC_POST in build_hc_combine: 3 fewer kernels per mix
+        // (QWEN4_HC_SPLIT_SCALE=0: one SCALE over the combined rows, as before)
+        static const bool split_scale = !getenv("QWEN4_HC_SPLIT_SCALE") || atoi(getenv("QWEN4_HC_SPLIT_SCALE")) != 0;
+        if (split_scale) {
+            lo     = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
+            inject = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1],
+                                                   ggml_row_size(lo_inject->type, n_lo)), 1.0f / (float) hc);
+        } else {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        }
         cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);

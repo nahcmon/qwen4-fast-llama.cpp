@@ -1,5 +1,6 @@
 #include "scale.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 
 #define MAX_GRIDDIM_X 0x7FFFFFFF
 
@@ -62,4 +63,51 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else {
         scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, src0, dst, stream);
     }
+}
+
+// SCALE -> SILU (qwen4exp hc mix: silu(lo / hc) on a strided view of the down matmul output)
+static __global__ void scale_silu_f32(const float * x, float * dst, const float scale, const float bias, const uint32_t k,
+                                      const uint3 ne0, const uint3 ne1, const uint3 ne2,
+                                      const uint32_t s01, const uint32_t s02, const uint32_t s03,
+                                      const uint32_t s1,  const uint32_t s2,  const uint32_t s3) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= k) {
+        return;
+    }
+
+    const uint2 d0 = fast_div_modulo(i,    ne0);
+    const uint2 d1 = fast_div_modulo(d0.x, ne1);
+    const uint2 d2 = fast_div_modulo(d1.x, ne2);
+
+    const size_t i_src = d0.y + size_t(d1.y)*s01 + size_t(d2.y)*s02 + size_t(d2.x)*s03;
+    const size_t i_dst = d0.y + size_t(d1.y)*s1  + size_t(d2.y)*s2  + size_t(d2.x)*s3;
+
+    const float v = scale * x[i_src] + bias;
+    dst[i_dst] = ggml_cuda_op_silu_single(v);
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * src0 = scale_node->src[0];
+    float scale;
+    float bias;
+    memcpy(&scale, (float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&bias,  (float *) scale_node->op_params + 1, sizeof(float));
+
+    const int64_t k = ggml_nelements(src0);
+    GGML_ASSERT(k <= std::numeric_limits<uint32_t>::max());
+    const size_t ts = sizeof(float);
+
+    const uint3 ne0 = init_fastdiv_values(src0->ne[0]);
+    const uint3 ne1 = init_fastdiv_values(src0->ne[1]);
+    const uint3 ne2 = init_fastdiv_values(src0->ne[2]);
+
+    const int64_t num_blocks = (k + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_silu_f32, launch_params, (const float *) src0->data, (float *) silu_node->data, scale, bias,
+        (uint32_t) k, ne0, ne1, ne2,
+        src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
+        silu_node->nb[1]/ts, silu_node->nb[2]/ts, silu_node->nb[3]/ts);
 }

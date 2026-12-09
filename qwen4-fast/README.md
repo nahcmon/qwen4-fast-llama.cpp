@@ -4,26 +4,36 @@ Branch `qwen4-fast` of llama.cpp plus a launcher that runs [Qwen4-35B-A3B](https
 on one 12 GB NVIDIA GPU in three modes:
 
 - **Fast + DFlash2** (`-Mode FastDraft`, the default): Fast plus a 286 MB speculative drafter. Same output as Fast,
-  ~160 tok/s, 4 chats.
-- **Fast** (`-Mode Fast`): Unsloth's UD-IQ1_M fully in VRAM with the full-precision (Q8) token table. ~125 tok/s, 8 chats.
+  ~157 tok/s, 64k context.
+- **Fast** (`-Mode Fast`): Unsloth's UD-IQ1_M fully in VRAM with the full-precision (Q8) token table. ~142 tok/s, 96k context.
 - **Quality** (`-Mode Quality`): our GPTQ quant ([nahcmon/Qwen4-35B-A3B-fast-GGUF](https://huggingface.co/nahcmon/Qwen4-35B-A3B-fast-GGUF)),
-  lower KLD than Unsloth's UD-Q4_K_XL, experts in system RAM with a GPU cache of the most used ones. ~60 tok/s, vision.
+  lower KLD than Unsloth's UD-Q4_K_XL, experts in system RAM with a GPU cache of the most used ones. ~50 tok/s, 128k context.
 
-All use a 36k context shared by all chats, q8_0 KV cache, and an OpenAI-compatible server with web UI on your LAN.
+Every mode takes images, serves 4 chats from one shared context and runs an OpenAI-compatible server with web UI on
+your LAN. KV cache: 4-bit (Hadamard-rotated) in the Fast modes, 8-bit in Quality.
 
 ## Results
 
-Current build, the three launcher modes (engine_ab.py: OpenAI client, 1 chat, 36k context, 3 x 384-token answers
-at temperature 0.6 + 6.4k / 28.8k-token prompts; prefill = prompt / time to first token):
+Current build, the three launcher modes with their defaults (engine_ab.py: OpenAI client, the launcher's default
+context and 4 chats, image input loaded, 3 x 384-token answers at temperature 0.6 + 6.4k / 28.8k-token prompts;
+prefill = prompt / time to first token):
 
 | | Fast + DFlash2 | Fast | Quality |
 |---|---:|---:|---:|
-| decode, short prompt | **159.9 tok/s** | 125.7 tok/s | 59.9 tok/s |
-| decode after a 28.8k prompt | **131.5 tok/s** | 100.2 tok/s | 58.6 tok/s |
-| prefill 6.4k / 28.8k tokens | 1,873 / 2,324 tok/s | **2,006 / 2,394 tok/s** | 993 / 1,658 tok/s (warm) |
-| quality: KLD vs Q8_0 / top-1 | 0.4134 / 82.56 % (same as Fast) | 0.4134 / 82.56 % | **0.0647 / 93.28 %** |
-| VRAM | 11.9 GB | 11.2 GB | 10.0 GB |
-| chats at once (default) | 4 | 8 | 4 |
+| context (shared by all chats) | 64k | **96k** | **128k** |
+| decode, short prompt | **157.3 tok/s** | 142.1 tok/s | 50.2 tok/s |
+| decode after a 28.8k prompt | **156.1 tok/s** | 109.3 tok/s | 54.5 tok/s |
+| prefill 6.4k / 28.8k tokens | 1,873 / 2,296 tok/s | **1,955 / 2,361 tok/s** | 381 (fresh start) / 1,554 tok/s |
+| quality: KLD vs Q8_0 / top-1 (with its KV cache) | same as Fast | 0.4155 / 82.49 % | **0.0669 / 93.29 %** |
+| image (4032x3024 photo, 1,001-token prompt) | 1.0 s | 1.0 s | ~1 s warm |
+| VRAM | 12.0 GB | 11.8 GB | 11.7 GB |
+
+Longest prompts tested per mode (vtest.py, through the launcher, with the image encoder loaded; no shared-memory
+growth): Fast + DFlash2 60k tokens at 1,798 tok/s then 130 tok/s decode, Fast 94k tokens at 1,819 tok/s then
+71 tok/s, Quality 123k tokens at 1,582 tok/s then 37 tok/s.
+
+The previous build at 36k context and 1 chat: Fast + DFlash2 159.9, Fast 125.7, Quality 59.9 tok/s; Quality had no
+room for more than 36k and images only in Quality mode.
 
 Quality mode went from ~31 to ~60 tok/s with a fix to the CUDA graph cache: it runs each token as ~40 graph pieces
 (experts partly on the CPU), and the old 4-entry cache evicted pieces of the current token every step.
@@ -137,6 +147,26 @@ the experts in RAM, or a ~10 GB model fully on the GPU. Hence two modes.
    small LRU (`GGML_CUDA_GRAPH_MAX`, 4). Quality mode runs each token as ~40 graph pieces, so every token evicted and
    re-recorded all of them. Graphs used within the last second are now never evicted (engine_ab.py, 1 chat):
    Quality 30.8 to 59.9 tok/s, Fast 120.2 to 125.7, Fast + DFlash2 154.8 to 159.9.
+11. **Fewer kernels per hyper-connection mix.** Each of the 80 mixes per token scaled one tensor and then split it, which
+   kept the scale out of two fusion patterns. Scaling the two views separately lets SCALE+SILU and
+   SCALE+SIGMOID+SCALE+HC_POST fuse: 9 kernels to 6 per mix, decode +3.5 %, perplexity bit-identical (Nsight Systems
+   trace: 2,437 kernels and 7.7 ms of GPU time per token, mat-vec 55 % of it).
+12. **A mat-vec kernel for short rows.** The MoE expert matrices have only 512-2,048 columns. llama.cpp's mat-vec kernel
+   gives each row a block of 128 threads, so for the IQ2_XS expert-down rows (512 columns) only 16 of 128 threads had
+   work. The new kernel gives a row 8-32 threads and computes several rows per warp (`GGML_CUDA_MMVQ_LANES=0` turns it
+   off). llama-bench tg128: 132 to 143-149 tok/s; KLD 0.4134 to 0.4136 (summation order only).
+13. **More context in the same VRAM.** The sparse-attention indexer's graph reserved a pooled-key buffer for every chat
+   holding the whole context at once (the cache is shared, so that cannot happen): ~7 MiB of compute buffer per 1k
+   context at 8 chats. Reserving for the cells the cache can actually hold cut the compute buffer from 748 to 446 MiB at
+   96k context. With a 4-bit Hadamard-rotated KV cache in the Fast modes (KLD 0.4155 vs 0.4142 for 8-bit; perplexity at
+   16k-token windows 2.6018 vs 2.6007) and 4 chats instead of 8 (each chat's recurrent state is 63 MB), the default
+   context went from 36k to 64k / 96k / 128k. Quality keeps an 8-bit KV cache: at its precision 4-bit KV costs more
+   (KLD 0.0669 to 0.0750, the same with the indexer keys at 8 bits), so at 128k its expert cache is 3.75 GB instead of
+   4.25 GB (`-Ctx 98304` keeps 4.25 GB, ~53 tok/s).
+14. **Images in every mode.** The image encoder (0.86 GB) stays in system RAM and its weights are streamed to the GPU
+   while an image is encoded (`MTMD_WEIGHTS_ON_HOST`, this branch): a 4032x3024 photo takes ~1 s and the VRAM goes to
+   context instead. With the encoder in VRAM at 36k context, Fast mode overflowed into shared memory and an image took
+   2.5-6 s. The drafter's batch for its context is 64 tokens instead of 256 (its compute buffer 257 to 64 MiB).
 
 ## Build (Windows, CUDA 13, VS 2022 Build Tools)
 
@@ -158,7 +188,7 @@ Download into the `qwen4-fast` folder (or any folder, then pass `-ModelDir`), ke
 | `UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf` (10.8 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | Fast |
 | `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` (21.8 GB, the Q8 token table) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | all modes |
 | `Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf` (0.29 GB) | [nahcmon/Qwen4-35B-A3B-fast-GGUF](https://huggingface.co/nahcmon/Qwen4-35B-A3B-fast-GGUF) | Fast + DFlash2 |
-| `mmproj-F16.gguf` (0.9 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `-Vision` |
+| `mmproj-F16.gguf` (0.9 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | images (all modes; `-NoVision` to skip) |
 
 ~~~powershell
 .\qwen4-fast\run-qwen4.ps1
@@ -167,19 +197,28 @@ Download into the `qwen4-fast` folder (or any folder, then pass `-ModelDir`), ke
 
 Without `-Mode` the launcher asks (Enter = Fast + DFlash2). On the first start of a mode it hard-links the files to the split names llama.cpp
 expects (`Qwen4-35B-A3B-<Mode>-0000N-of-00002.gguf`, no extra disk space). Options: `-Mode FastDraft|Fast|Quality`, `-Ctx`,
-`-Parallel` (default 4 FastDraft, 8 Fast, 4 Quality), `-Vision` (Quality only), `-Foreground`, `-Port`, `-LocalOnly`, `-CacheRam`,
+`-Parallel` (default 4; e.g. `-Parallel 8 -Ctx 65536` in Fast mode), `-Kv q4_0|q8_0`, `-NoVision`, `-ImageTokens`, `-Foreground`, `-Port`, `-LocalOnly`, `-CacheRam`,
 `-ModelDir`, `-Engine`. The server listens on the whole LAN without a password unless you pass `-LocalOnly`; the API
 model name is `qwen4-35b-a3b`.
 
-Launcher test (launch_test.py: start `run-qwen4.ps1` as a user would, greeting, a photo in Quality mode, a 6.2k-token
-paste, a follow-up; numbers from the server's own timings):
+Launcher test with images in every mode (vtest.py: start `run-qwen4.ps1` with its defaults, then a synthetic image
+whose content is checked, a 4032x3024 photo, and a long paste; GPU and shared memory sampled every second):
+
+| | image with known content | photo | long paste | decode after it | shared GPU memory growth |
+|---|---:|---:|---:|---:|---:|
+| Fast + DFlash2 (64k) | 0.83 s, correct | 0.99 s | 60k tokens, 1,798 tok/s | 130 tok/s | 0 MB |
+| Fast (96k) | 0.83 s, correct | - | 94k tokens, 1,819 tok/s | 71 tok/s | 0 MB |
+| Quality (128k, fresh start) | 19 s (experts still on disk), correct | 4.8 s | 123k tokens, 1,582 tok/s | 37 tok/s | 0 MB |
+
+Earlier launcher test (launch_test.py, 36k context: greeting, a photo in Quality mode, a 6.2k-token paste, a follow-up;
+numbers from the server's own timings):
 
 | | paste prefill | decode | follow-up first token | VRAM |
 |---|---:|---:|---:|---:|
 | Fast | 1,949-2,016 tok/s | 110-116 tok/s | 134-169 ms | 11.6 GB |
 | Quality + `-Vision` | 290-700 tok/s (fresh start, experts still on disk) | 44-49 tok/s | - | 10.7 GB |
 
-In Quality mode with `-Vision` the model described the test photo (red circle, blue square, the text "QWEN 42") correctly.
+The model reads the test image (red circle, blue square, the text "TIGER 42") correctly in every mode.
 
 Quality mode needs ~26 GB of free RAM for the file cache and the model on an SSD.
 

@@ -4,13 +4,14 @@
 # Stop it with .\stop-qwen4.ps1
 #
 #   .\run-qwen4.ps1                    # asks for the mode
-#   .\run-qwen4.ps1 -Mode FastDraft    # Fast + DFlash2 drafter: ~160 tok/s, same output as Fast, 4 chats
-#   .\run-qwen4.ps1 -Mode Fast         # whole model in VRAM, ~125 tok/s, lower quality (top-1 ~83 % vs Q8), 8 chats
-#   .\run-qwen4.ps1 -Mode Quality      # Q4-level quality (top-1 93.3 % vs Q8), experts in system RAM, ~60 tok/s
-#   .\run-qwen4.ps1 -Ctx 65536         # different context size (default 36864)
-#   .\run-qwen4.ps1 -Parallel 2        # how many requests run at the same time (default: Fast 8, Quality 4)
-#   .\run-qwen4.ps1 -Mode Quality -Vision   # image input (mmproj-F16.gguf, Quality mode only)
-#   .\run-qwen4.ps1 -Mode Quality -Vision -ImageTokens 2048   # more detail per image (default 1024; more needs more VRAM)
+#   .\run-qwen4.ps1 -Mode FastDraft    # Fast + DFlash2 drafter: ~157 tok/s, same output as Fast, 64k context
+#   .\run-qwen4.ps1 -Mode Fast         # whole model in VRAM, ~142 tok/s, lower quality (top-1 ~83 % vs Q8), 96k context
+#   .\run-qwen4.ps1 -Mode Quality      # Q4-level quality (top-1 93.3 % vs Q8), experts in system RAM, ~50 tok/s, 128k
+#   .\run-qwen4.ps1 -Ctx 32768         # different context size (defaults above: the most that fits in 12 GB)
+#   .\run-qwen4.ps1 -Parallel 8 -Ctx 65536   # how many requests run at the same time (default 4)
+#   .\run-qwen4.ps1 -Kv q8_0 -Ctx 36864      # Fast modes: 8-bit KV cache instead of 4-bit (KLD 0.4142 vs 0.4155, 2x memory)
+#   .\run-qwen4.ps1 -NoVision          # no image input (it is on by default in every mode, mmproj-F16.gguf)
+#   .\run-qwen4.ps1 -ImageTokens 2048  # more detail per image (default 1024; more needs more VRAM)
 #   .\run-qwen4.ps1 -Foreground        # run in this window (Ctrl+C to stop) instead of the background
 #   .\run-qwen4.ps1 -ModelDir D:\models -Engine C:\llama\llama-server.exe   # other locations
 #
@@ -28,21 +29,23 @@
 #    cache: it is stored once and not processed again (LLAMA_KV_FORK=0 turns this off).
 #  - Reasoning: the web UI's selector (Off / low / high / xhigh) and the API's reasoning_effort both work;
 #    "off" (or enable_thinking=false) answers directly. Default sampling is Qwen's: temp 0.6, top-p 0.95, top-k 20.
-#  - Quality mode keeps the experts in system RAM and a 4.5 GB cache of the most used experts on the GPU.
+#  - Quality mode keeps the experts in system RAM and a 3.75-4.25 GB cache of the most used experts on the GPU.
 #    It needs the model on an SSD and ~25 GB of free RAM for the file cache. The first prompts after a start are
 #    slower (a long paste ~300-700 tok/s) while the experts they use are read from disk; after a few requests a
 #    long prompt runs at ~1,500-1,700 tok/s.
 #  - The per-layer token table (the 2nd file, 21.8 GB) always stays in system RAM; only the rows a token needs are read.
-#  - VRAM: Fast ~11.0-11.6 GB, Quality ~9.6-11.4 GB (more chats = more). Close other GPU-heavy apps first: if VRAM
+#  - VRAM: ~11.4-12.0 GB in every mode at its default context (more chats or context = more). Close other GPU-heavy apps first: if VRAM
 #    overflows, Windows silently spills into shared memory and speed drops a lot.
 #  - Network: there is no password. Anyone on your Wi-Fi/LAN can use the chat while it runs; use -LocalOnly on
 #    untrusted networks. If other devices can't connect, allow llama-server.exe in the Windows Firewall prompt.
 #  - The model name for API clients is "qwen4-35b-a3b". Log file: qwen4-server.log next to this script.
 param(
     [ValidateSet('', 'FastDraft', 'Fast', 'Quality')][string]$Mode = '',
-    [int]$Ctx = 36864,
+    [int]$Ctx = 0,
+    [ValidateSet('', 'q8_0', 'q4_0')][string]$Kv = '',
     [int]$Parallel = 0,
     [switch]$Vision,
+    [switch]$NoVision,
     [switch]$Draft,
     [int]$ImageTokens = 1024,
     [switch]$Foreground,
@@ -64,18 +67,21 @@ if (Test-Path $pidFile) {
 
 if (-not $Mode) {
     Write-Host "Qwen4-35B-A3B - pick a mode:"
-    Write-Host "  1) Fast + DFlash2  same output as Fast          | ~160 tok/s, ~130 after a 28k prompt, prefill ~1,870-2,320 tok/s | all in VRAM, 4 chats"
-    Write-Host "  2) Fast            top-1 82.6 % vs Q8, KLD 0.41  | ~125 tok/s, ~100 after a 28k prompt, prefill ~2,000-2,400 tok/s | all in VRAM, 8 chats"
-    Write-Host "  3) Quality         top-1 93.3 % vs Q8, KLD 0.065 | ~60 tok/s, prefill ~1,000-1,650 tok/s (warm) | experts in RAM, 4 chats, vision"
+    Write-Host "  1) Fast + DFlash2  same output as Fast          | ~157 tok/s, ~150 after a 28k prompt, prefill ~1,870-2,300 tok/s | 64k context"
+    Write-Host "  2) Fast            top-1 82.6 % vs Q8, KLD 0.41  | ~142 tok/s, ~110 after a 28k prompt, prefill ~1,950-2,360 tok/s | 96k context"
+    Write-Host "  3) Quality         top-1 93.3 % vs Q8, KLD 0.067 | ~50 tok/s, prefill ~1,550 tok/s (warm)                         | 128k context"
+    Write-Host "  all modes: image input, 4 chats at once, the GPU part stays inside 12 GB"
     $pick = Read-Host "Mode [1]"
     $Mode = switch ($pick) { '2' { 'Fast' } '3' { 'Quality' } default { 'FastDraft' } }
 }
+$Vision = -not $NoVision   # image input is on by default (-Vision is kept for old command lines)
 if ($Mode -eq 'FastDraft') { $Mode = 'Fast'; $Draft = $true }   # -Mode Fast -Draft still works too
 if ($Draft -and $Mode -ne 'Fast') { Write-Host "-Draft is only tested in Fast mode so far." -ForegroundColor Red; exit 1 }
-# the drafter needs ~300 MB of VRAM: with it, 4 chats fit at 36k context (8 would spill into shared memory)
-if ($Parallel -le 0) { $Parallel = if ($Mode -eq 'Fast') { if ($Draft) { 4 } else { 8 } } else { 4 } }
+# 4 chats by default: each chat's recurrent state takes ~63 MB of VRAM, which goes to context instead
+if ($Parallel -le 0) { $Parallel = 4 }
+# largest context per mode that stays in VRAM through a full-length paste with an image encoder loaded (4 chats)
+if ($Ctx -le 0) { $Ctx = if ($Mode -eq 'Quality') { 131072 } elseif ($Draft) { 65536 } else { 98304 } }
 
-if ($Vision -and $Mode -eq 'Fast') { Write-Host "-Vision needs Quality mode (Fast mode has no VRAM left for the image encoder)." -ForegroundColor Red; exit 1 }
 
 # hard-link the downloaded files to the split names llama.cpp expects (<prefix>-00001/00002-of-00002.gguf)
 $src = @{ 1 = $(if ($Mode -eq 'Fast') { 'Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf' } else { 'Qwen4-35B-A3B-Quality-00001-of-00002.gguf' });
@@ -89,9 +95,12 @@ foreach ($n in 1, 2) {
     catch { Write-Host "Could not link $($src[$n]) -> $(Split-Path $dst -Leaf) ($($_.Exception.Message)). Copy or rename it yourself." -ForegroundColor Red; exit 1 }
 }
 $model = Join-Path $ModelDir "Qwen4-35B-A3B-$Mode-00001-of-00002.gguf"
+# Fast: 4-bit KV with the Hadamard rotation (KLD 0.4155 vs 0.4142 for q8_0, PPL at 16k context 2.6018 vs 2.6007),
+# half the memory. Quality keeps q8_0: there 4-bit KV costs more than the quant itself saves (KLD 0.0669 -> 0.0750)
+if (-not $Kv) { $Kv = if ($Mode -eq 'Quality') { 'q8_0' } else { 'q4_0' } }
 
 $common = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', "$Parallel",
-            '-ctk', 'q8_0', '-ctv', 'q8_0', '-lzm', 'on', '-ot', 'per_layer_token_embd=CPU',
+            '-ctk', $Kv, '-ctv', $Kv, '-lzm', 'on', '-ot', 'per_layer_token_embd=CPU',
             '--cache-ram', "$CacheRam", '--ctx-checkpoints', '2', '--alias', 'qwen4-35b-a3b',
             '--temp', '0.6', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0', '-bs',
             '--host', $(if ($LocalOnly) { '127.0.0.1' } else { '0.0.0.0' }), '--port', "$Port")
@@ -101,10 +110,17 @@ if ($Draft) {
     if (-not (Test-Path $drafter)) { Write-Host "Missing file: $drafter (see the file list at the top of this script)" -ForegroundColor Red; exit 1 }
     # DFlash2 drafts from the target's hidden states; 3 tokens per step is fastest at Qwen's sampling temperatures
     $common += @('-md', $drafter, '--spec-type', 'draft-dflash2', '--spec-draft-n-max', '3', '--spec-draft-n-min', '1',
-                 '-ngld', '99', '-ctkd', 'bf16', '-ctvd', 'bf16', '--spec-draft-n-ubatch', '256',
+                 '-ngld', '99', '-ctkd', 'bf16', '-ctvd', 'bf16', '--spec-draft-n-ubatch', $(if ($env:QWEN4_DRAFT_UB) { $env:QWEN4_DRAFT_UB } else { '64' }),
                  '--spec-draft-sampling', 'probabilistic', '--spec-draft-p-min', '0.0')
 }
 if ($Vision) { $common += @('--mmproj', (Join-Path $ModelDir "mmproj-F16.gguf"), '--image-max-tokens', "$ImageTokens") }
+# the image encoder weights (0.86 GB) stay in system RAM and are streamed to the GPU while an image is encoded
+# (~1 s per photo); the VRAM goes to context and the expert cache instead
+# (QWEN4_MMPROJ_GPU=1: weights in VRAM, QWEN4_MMPROJ_CPU=1: encode on the CPU; for tests)
+if ($Vision -and -not $env:QWEN4_MMPROJ_GPU) {
+    if ($env:QWEN4_MMPROJ_CPU) { $common += '--no-mmproj-offload' } elseif (-not $env:MTMD_WEIGHTS_ON_HOST) { $env:MTMD_WEIGHTS_ON_HOST = '2' }
+}
+if ($env:QWEN4_MMPROJ) { $common[$common.IndexOf('--mmproj') + 1] = $env:QWEN4_MMPROJ }
 
 if ($Mode -eq 'Fast') {
     # Unsloth UD-IQ1_M (10.8 GB) fully on the GPU; the token table comes from Q8_0 and stays in RAM
@@ -112,11 +128,14 @@ if ($Mode -eq 'Fast') {
 } else {
     # GPTQ Q4/Q5/Q6 experts + all other tensors at Q8_0. Experts stay in RAM, the GPU caches the most used ones;
     # small batches (decode, a few chats) compute 85 % of the cache misses on the CPU instead of uploading them.
-    $cacheMib = if ($Vision) { 3584 } else { 4608 }
+    $cacheMib = if ($Vision -and $env:QWEN4_MMPROJ_GPU) { 3584 } elseif ($Vision) { 4352 } else { 4608 }
+    if ($Kv -eq 'q8_0' -and $Ctx -gt 98304) { $cacheMib -= 512 }   # 8-bit KV at 128k: 0.5 GB less expert cache
+    if ($env:QWEN4_MOE_CACHE_MIB) { $cacheMib = [int]$env:QWEN4_MOE_CACHE_MIB }
     $args2 = $common + @('-ub', '4096', '-b', '4096', '-t', '6', '--cpu-moe', '--moe-cache-mib', "$cacheMib",
                          '--moe-cache-cpu-share', '0.85')
 }
 
+if ($env:QWEN4_EXTRA) { $args2 += $env:QWEN4_EXTRA.Split(' ', [StringSplitOptions]::RemoveEmptyEntries) }   # extra server flags, for tests
 if ($Foreground) { & $exe @args2; exit $LASTEXITCODE }
 
 $p = Start-Process -FilePath $exe -ArgumentList $args2 -WindowStyle Hidden -PassThru `

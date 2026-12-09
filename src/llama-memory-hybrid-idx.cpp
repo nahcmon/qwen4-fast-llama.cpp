@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cassert>
 #include <cmath>
 #include <iterator>
@@ -65,8 +66,19 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
+        // LLAMA_IDX_CACHE_TYPE=q8_0 etc.: indexer key cache type independent of -ctk (default: same as -ctk)
+        ggml_type type_k_idx = type_k;
+        if (const char * t = getenv("LLAMA_IDX_CACHE_TYPE")) {
+            for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
+                const char * name = ggml_type_name((ggml_type) i);
+                if (name && strcmp(name, t) == 0) {
+                    type_k_idx = (ggml_type) i;
+                }
+            }
+        }
+
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_k_idx, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
@@ -498,7 +510,13 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        // Reserve for every pool the cells can form once (plus one partial pool per sequence), not for every
+        // sequence holding the whole cache: with a unified cache that over-reserved n_seq_max times, ~7 MiB of
+        // compute buffer per 1k context at 8 chats. Sequences sharing a prefix list its pools once each, so a
+        // larger batch can still occur; ggml-alloc then grows the buffer for it. QWEN4_KPOOL_RESERVE_FULL=1: old size.
+        static const bool full = getenv("QWEN4_KPOOL_RESERVE_FULL") && atoi(getenv("QWEN4_KPOOL_RESERVE_FULL")) != 0;
+        const uint64_t n_pool_max = full ? uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max() :
+            uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_stream() + idx->get_n_seq_max();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;

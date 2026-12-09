@@ -945,6 +945,18 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        // MTMD_WEIGHTS_ON_HOST=1: keep the encoder weights in system RAM (pinned when the GPU offers it, =2 pageable)
+        // and still compute on the GPU: the scheduler copies each weight over PCIe when its op runs (op offload).
+        // For a GPU whose VRAM is full with the language model: ~0 VRAM for weights, encode stays on the GPU.
+        if (device) {
+            const char * wh = getenv("MTMD_WEIGHTS_ON_HOST");
+            if (wh && atoi(wh) != 0) {
+                ggml_backend_buffer_type_t host = atoi(wh) == 1 ? ggml_backend_dev_host_buffer_type(device) : nullptr;
+                buft = host ? host : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+                LOG_INF("%s: encoder weights in host memory (%s), compute on %s\n", __func__,
+                        ggml_backend_buft_name(buft), ggml_backend_dev_name(device));
+            }
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder

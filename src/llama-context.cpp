@@ -3109,6 +3109,19 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
 
+    // LLAMA_GRAPH_BIG=N: list the graph tensors of at least N MiB (finding what the compute buffer holds)
+    if (const char * big = getenv("LLAMA_GRAPH_BIG"); big && gf) {
+        const size_t lim = (size_t) atoi(big) << 20;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            if (ggml_nbytes(t) >= lim) {
+                LLAMA_LOG_INFO("graph_big: %-32s %-12s %-5s [%lld,%lld,%lld,%lld] %.1f MiB%s\n", t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                    (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_nbytes(t)/1048576.0,
+                    t->view_src ? " (view)" : "");
+            }
+        }
+    }
+
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
     for (auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());

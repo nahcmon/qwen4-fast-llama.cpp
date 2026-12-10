@@ -25,8 +25,8 @@ own files.
 2. Clone this repository and double-click **`start.bat`**.
 
 The first run builds the engine (10-30 minutes). Every run asks which mode to use, offers to download the files that
-mode is missing from Hugging Face, starts the server and opens the web UI. A key press in that window stops the
-server; `stop.bat` does the same later.
+mode is missing from Hugging Face, starts the server and opens the web UI. A key press in that window, or closing it, stops the
+server; `stop.bat` stops one started with the launcher scripts.
 
 ## Results
 

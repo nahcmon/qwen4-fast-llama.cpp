@@ -15,8 +15,8 @@ if errorlevel 1 goto fail
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0qwen4-fast\run-qwen4.ps1" -Open %*
 if errorlevel 1 goto fail
 echo.
-echo The server runs in the background. Press a key to stop it, or close this window to leave it
-echo running (stop.bat stops it later).
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0qwen4-fast\stop-with-window.ps1" -Stop "%~dp0qwen4-fast\stop-qwen4.ps1"
+echo The server runs in the background. Press a key or close this window to stop it.
 pause >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0qwen4-fast\stop-qwen4.ps1"
 ping -n 4 127.0.0.1 >nul

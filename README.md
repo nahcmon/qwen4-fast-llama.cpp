@@ -276,7 +276,7 @@ cmake --build build-cuda --target llama-server
 | `mmproj-F16.gguf` (0.9 GB) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | images (all modes; `-NoVision` to skip) |
 
 ~~~powershell
-.\start.bat                      # one click: mode menu, web UI, a key press stops the server
+.\start.bat                      # one click: mode menu, web UI; a key press or closing the window stops the server
 .\qwen4-fast\run-qwen4.ps1        # the launcher itself, with all options
 .\qwen4-fast\stop-qwen4.ps1
 ~~~

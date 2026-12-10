@@ -70,6 +70,12 @@ Quality prefill: the model plus its token table (~47 GB) is larger than 32 GB of
 start reads experts from disk (643 tok/s for a 25.7k prompt); after that it runs at 1,500-1,700 tok/s (5 different
 prompts in a row on one server, warm_prefill.py). A freshly started server measured by bench.py shows 493 / 707 tok/s.
 
+Since the Dec 10 build the server reads every page of the experts into RAM right after it has loaded (4 low-priority
+threads; `LLAMA_MOE_CACHE_PREFAULT=0` turns it off), so the first paste no longer waits for the disk. Launcher, 2 runs
+each: a 6.4k-token first prompt 397-404 to 870-1,003 tok/s, a 28.8k-token prompt 1,305-1,394 to 1,483-1,600 tok/s,
+decode unchanged. Uploads of missing experts go through a small page-locked staging buffer (`LLAMA_MOE_CACHE_STAGE=0`
+turns it off).
+
 ### Quality
 
 kld.py, 80 x 512 tokens of llama.cpp documentation, KLD and top-1 agreement vs Unsloth's Q8_0:

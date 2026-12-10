@@ -1554,6 +1554,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (ggml_cuda_exact_for(ids != nullptr)) {
         return false;
     }
+    if (ggml_cuda_float_act() == 2) {
+        return false; // the few-row kernels read one activation plane; MMQ / MMVQ take these batches
+    }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row

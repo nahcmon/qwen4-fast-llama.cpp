@@ -848,6 +848,8 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+    // GGML_CUDA_FLOAT_ACT=2: the same blocks of the second activation plane (rounding error of the first)
+    const block_q8_1 * y2 = fusion.y_q2 ? (const block_q8_1 *) fusion.y_q2 + (y - (const block_q8_1 *) vy) : nullptr;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
@@ -883,10 +885,18 @@ static __global__ void mul_mat_vec_q(
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                if (y2) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y2[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                }
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
                             vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        if (y2) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y2[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -1041,6 +1051,8 @@ static __global__ void mul_mat_vec_q_lanes(
     }
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+    // GGML_CUDA_FLOAT_ACT=2: the same blocks of the second activation plane (rounding error of the first)
+    const block_q8_1 * y2 = fusion.y_q2 ? (const block_q8_1 *) fusion.y_q2 + (y - (const block_q8_1 *) vy) : nullptr;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row_c*stride_row_x;
 
     float tmp = 0.0f;
@@ -1049,9 +1061,15 @@ static __global__ void mul_mat_vec_q_lanes(
     for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += tpr / lanes_per_block) {
         const int kby = kbx * (qk/QK8_1);
         tmp += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+        if (y2) {
+            tmp += vec_dot_q_cuda(vx, &y2[kby], kbx_offset + kbx, kqs);
+        }
         if constexpr (has_fusion) {
             if (use_gate) {
                 tmp_gate += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + kbx, kqs);
+                if (y2) {
+                    tmp_gate += vec_dot_q_cuda(vgate, &y2[kby], kbx_offset + kbx, kqs);
+                }
             }
         }
     }
@@ -1226,6 +1244,8 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
+    // GGML_CUDA_FLOAT_ACT=2: the same blocks of the second activation plane (rounding error of the first)
+    const block_q8_1 * y2 = fusion.y_q2 ? (const block_q8_1 *) fusion.y_q2 + (y - (const block_q8_1 *) vy) : nullptr;
     const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
 
     // partial sum for each thread
@@ -1240,9 +1260,15 @@ static __global__ void mul_mat_vec_q_moe(
         for (int i = 0; i < rows_per_thread; ++i) {
             const int r = lanes ? sub : i;
             tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + r*stride_row_x + kbx, kqs);
+            if (y2) {
+                tmp[i] += vec_dot_q_cuda(vx, &y2[kby], kbx_offset + r*stride_row_x + kbx, kqs);
+            }
             if constexpr (has_fusion) {
                 if (use_gate) {
                     tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + r*stride_row_x + kbx, kqs);
+                    if (y2) {
+                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y2[kby], kbx_offset + r*stride_row_x + kbx, kqs);
+                    }
                 }
             }
         }
@@ -1910,11 +1936,19 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    // GGML_CUDA_FLOAT_ACT=2: a second plane with the rounding error of the first, the kernels add its dot product
+    const bool two_plane = ggml_cuda_float_act() == 2;
+    ggml_cuda_pool_alloc<char> src1_q2(ctx.pool());
     {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (two_plane) {
+            src1_q2.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q2.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream, /*residual=*/true);
+            fusion_local.y_q2 = src1_q2.get();
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

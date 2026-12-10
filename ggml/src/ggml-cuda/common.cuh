@@ -7,6 +7,13 @@ static inline bool ggml_cuda_exact() {
     static const bool exact = getenv("GGML_CUDA_EXACT") != nullptr;
     return exact;
 }
+// GGML_CUDA_FLOAT_ACT=2: a second 8-bit activation plane holds the rounding error of the first, quantized at 1/200 of
+// its scale. The quantized kernels (MMVQ and MMQ, every weight type) add a second integer dot product with the same
+// weights: ~15-bit activations instead of 8-bit. Batches of the few-row MMQ go to MMQ / MMVQ while it is set.
+static inline int ggml_cuda_float_act() {
+    static const int res = [] { const char * e = getenv("GGML_CUDA_FLOAT_ACT"); return e != nullptr ? atoi(e) : 0; }();
+    return res;
+}
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -1575,6 +1582,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // GGML_CUDA_FLOAT_ACT=2 (MMVQ): a second Q8_1 buffer in the layout of the first with its rounding error
+    const void * y_q2 = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {

@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -31,6 +35,7 @@
     #endif
     #include <malloc.h>
     #include <windows.h>
+    #include <psapi.h>
     #include <io.h>
 #endif
 
@@ -859,14 +864,90 @@ struct llama_mmap::impl {
             LLAMA_LOG_DEBUG("skipping PrefetchVirtualMemory because _WIN32_WINNT < 0x602\n");
 #endif
         }
+
+        start_lazy_trim(lazy_ranges);
+    }
+
+    // Windows keeps every page of a mapped file that was read once in the process working set ("RAM in use")
+    // until the system runs short, so a model uploaded to the GPU through the mapping and a lazy tensor read row
+    // by row (Qwen4's 20 GB per-layer token table) end up as tens of GB of resident memory. VirtualUnlock on
+    // pages that are not locked takes them out of the working set: they move to the standby list, where they
+    // still serve as file cache (the next read is a soft fault) but count as available memory.
+    void release_pages(size_t first, size_t last) const {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page = si.dwPageSize;
+        first = (first + page - 1) & ~(page - 1);
+        last  = std::min(last, size) & ~(page - 1);
+        // in pieces: the call holds the working-set lock, and page faults of the compute threads wait for it
+        const size_t piece = 64ull * 1024 * 1024;
+        for (size_t offs = first; offs < last; offs += piece) {
+            VirtualUnlock((char *) addr + offs, std::min(piece, last - offs)); // "fails" with ERROR_NOT_LOCKED by design
+        }
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        // a view cannot be unmapped in part; the pages are released instead and the range stays readable
+        if (std::getenv("LLAMA_MMAP_KEEP_RESIDENT") == nullptr) {
+            release_pages(first, last);
+        }
     }
 
+    // lazy ranges are released again while the model is in use: a low-priority thread watches the working set of
+    // the process and, once it has grown by LLAMA_LAZY_TRIM_MIB (default 1024, 0 = never) since the last release,
+    // takes the pages of the lazy ranges out of it. Rows in use stay resident between two releases, so the reads
+    // cost nothing extra; a release on a timer (every 2 s) measured 4-9 % slower prefill and decode.
+    static size_t working_set_bytes() {
+        PROCESS_MEMORY_COUNTERS pmc;
+        return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) ? (size_t) pmc.WorkingSetSize : 0;
+    }
+
+    void start_lazy_trim(const llama_mmap::ranges & lazy_ranges) {
+        long long trim_mib = 1024;
+        if (const char * env = std::getenv("LLAMA_LAZY_TRIM_MIB")) {
+            trim_mib = std::atoll(env);
+        }
+        if (lazy_ranges.empty() || trim_mib <= 0 || std::getenv("LLAMA_MMAP_KEEP_RESIDENT") != nullptr) {
+            return;
+        }
+        lazy = lazy_ranges;
+        const size_t budget = (size_t) trim_mib * 1024 * 1024;
+        trim_thread = std::thread([this, budget] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            size_t floor = 0; // working set right after the last release (0 = not measured yet: the model is still loading)
+            std::unique_lock<std::mutex> lock(trim_mutex);
+            while (!trim_cv.wait_for(lock, std::chrono::milliseconds(250), [this] { return trim_stop; })) {
+                lock.unlock();
+                const size_t ws = working_set_bytes();
+                if (floor == 0 || ws < floor) {
+                    floor = ws;
+                } else if (ws - floor >= budget) {
+                    for (const auto & range : lazy) {
+                        release_pages(range.first, range.second);
+                    }
+                    floor = working_set_bytes();
+                }
+                lock.lock();
+            }
+        });
+        LLAMA_LOG_INFO("%s: lazy tensors leave the working set after %lld MiB of growth (LLAMA_LAZY_TRIM_MIB)\n", __func__, trim_mib);
+    }
+
+    llama_mmap::ranges      lazy;
+    std::thread             trim_thread;
+    std::mutex              trim_mutex;
+    std::condition_variable trim_cv;
+    bool                    trim_stop = false;
+
     ~impl() {
+        if (trim_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(trim_mutex);
+                trim_stop = true;
+            }
+            trim_cv.notify_all();
+            trim_thread.join();
+        }
         if (hMapping) {
             if (addr) {
                 if (!UnmapViewOfFile(addr)) {

@@ -2,6 +2,7 @@
 # Starts an OpenAI-compatible server + web UI on port 8080 in the background, reachable from every
 # device on your local network (phone, laptop, ...). Use -LocalOnly to keep it on this PC only.
 # Stop it with .\stop-qwen4.ps1
+# One click: start.bat in the repository root runs this script, opens the web UI and stops the server on a key press.
 #
 #   .\run-qwen4.ps1                    # asks for the mode
 #   .\run-qwen4.ps1 -Mode FastDraft    # Fast + DFlash2 drafter: ~157 tok/s, same output as Fast, 64k context
@@ -25,7 +26,8 @@
 #   all:     Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf      (unsloth/Qwen4-35B-A3B-GGUF, folder Q8_0: the Q8 token table)
 #   vision:  mmproj-F16.gguf                             (unsloth/Qwen4-35B-A3B-GGUF)
 #   FastDraft: Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf          (nahcmon/Qwen4-35B-A3B-fast-GGUF)
-# A mode only needs its own files. On first start the launcher hard-links them to
+# A mode only needs its own files; if one is missing the launcher lists what is missing and offers to download it
+# (curl, resumable; HF_ENDPOINT selects a mirror). On first start the launcher hard-links them to
 # Qwen4-35B-A3B-<Mode>-0000N-of-00002.gguf (no extra disk space).
 #
 # Notes:
@@ -61,6 +63,7 @@ param(
     [int]$Port = 8080,
     [int]$CacheRam = 0,
     [switch]$LocalOnly,
+    [switch]$Open,           # open the web UI in the browser when the server is ready
     [string]$ModelDir = $PSScriptRoot,
     [string]$Engine = (Join-Path $PSScriptRoot "..\build-cuda\bin\llama-server.exe")
 )
@@ -71,7 +74,11 @@ $logFile = Join-Path $PSScriptRoot "qwen4-server.log"
 
 if (Test-Path $pidFile) {
     $old = Get-Process -Id ([int](Get-Content $pidFile -Raw).Trim()) -ErrorAction SilentlyContinue
-    if ($old -and $old.Path -eq $exe) { Write-Host "Server already running (PID $($old.Id)). Run .\stop-qwen4.ps1 first." -ForegroundColor Yellow; exit 1 }
+    if ($old -and $old.Path -eq $exe) {
+        Write-Host "Server already running (PID $($old.Id)). Run .\stop-qwen4.ps1 first to change the mode." -ForegroundColor Yellow
+        if ($Open) { Start-Process "http://127.0.0.1:$Port"; exit 0 }
+        exit 1
+    }
 }
 
 if (-not $Mode) {
@@ -99,6 +106,37 @@ if ($Ctx -le 0) { $Ctx = if ($Mode -eq 'Original' -or $Draft) { 65536 } elseif (
 $prefix = if ($Mode -eq 'Original' -and $Q8) { 'Q8_0' } else { $Mode }
 $src = @{ 1 = $(if ($Mode -eq 'Fast') { 'Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf' } else { "Qwen4-35B-A3B-$prefix-00001-of-00002.gguf" });
           2 = 'Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf' }
+# files this start needs and does not find: list them, ask once, download with curl (resumes a .part file)
+$hf = if ($env:HF_ENDPOINT) { $env:HF_ENDPOINT.TrimEnd('/') } else { 'https://huggingface.co' }
+$ours = 'nahcmon/Qwen4-35B-A3B-fast-GGUF/resolve/main'; $unsloth = 'unsloth/Qwen4-35B-A3B-GGUF/resolve/main'
+$files = @{   # name = path on Hugging Face, size in GB
+    'Qwen4-35B-A3B-Quality-00001-of-00002.gguf'  = @("$ours/Qwen4-35B-A3B-Quality-00001-of-00002.gguf", 25.1)
+    'Qwen4-35B-A3B-Original-00001-of-00002.gguf' = @("$ours/Qwen4-35B-A3B-Original-00001-of-00002.gguf", 30.2)
+    'Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf'          = @("$ours/Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf", 0.3)
+    'Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf' = @("$unsloth/UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 10.8)
+    'Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf'     = @("$unsloth/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 38.2)
+    'Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf'     = @("$unsloth/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", 21.8)
+    'mmproj-F16.gguf'                            = @("$unsloth/mmproj-F16.gguf", 0.9)
+}
+$need = @()
+foreach ($n in 1, 2) { if (-not (Test-Path (Join-Path $ModelDir "Qwen4-35B-A3B-$prefix-0000$n-of-00002.gguf"))) { $need += $src[$n] } }
+if ($Draft) { $need += 'Qwen4-35B-A3B-DFlash2-Q5_K_M.gguf' }
+if ($Vision -and -not $env:QWEN4_MMPROJ) { $need += 'mmproj-F16.gguf' }
+$missing = @($need | Where-Object { -not (Test-Path (Join-Path $ModelDir $_)) })
+if ($missing) {
+    Write-Host "Files this mode needs and that are not in ${ModelDir}:" -ForegroundColor Yellow
+    $total = 0
+    foreach ($f in $missing) { $total += $files[$f][1]; Write-Host ('  {0,-46} {1,5:N1} GB' -f $f, $files[$f][1]) }
+    $answer = Read-Host ('Download them now from Hugging Face ({0:N1} GB)? [y/N]' -f $total)
+    if ($answer -notmatch '^[yYjJ]') { Write-Host 'Not downloaded. The file list with the sources is at the top of this script; -ModelDir names another folder.' -ForegroundColor Red; exit 1 }
+    foreach ($f in $missing) {
+        $target = Join-Path $ModelDir $f
+        Write-Host "Downloading $f ..."
+        & curl.exe -L --fail --retry 5 --retry-delay 5 -C - -o "$target.part" "$hf/$($files[$f][0])"
+        if ($LASTEXITCODE -ne 0) { Write-Host "Download of $f stopped (curl exit code $LASTEXITCODE). Start again to resume it." -ForegroundColor Red; exit 1 }
+        Move-Item "$target.part" $target
+    }
+}
 foreach ($n in 1, 2) {
     $dst = Join-Path $ModelDir "Qwen4-35B-A3B-$prefix-0000$n-of-00002.gguf"
     if (Test-Path $dst) { continue }
@@ -184,3 +222,4 @@ if (-not $LocalOnly) {
     Write-Host "No password - anyone on your network can use it while it runs." -ForegroundColor DarkYellow
 }
 Write-Host "Stop with: .\stop-qwen4.ps1"
+if ($Open) { Start-Process "http://127.0.0.1:$Port" }

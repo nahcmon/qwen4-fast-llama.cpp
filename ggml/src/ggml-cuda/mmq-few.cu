@@ -1541,7 +1541,19 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
 }
 
+// GGML_CUDA_EXACT_PART=moe|trunk limits GGML_CUDA_EXACT to the expert matmuls or to all the others (diagnostics)
+extern bool ggml_cuda_exact_in_id;
+static bool ggml_cuda_exact_for(const bool moe) {
+    if (!ggml_cuda_exact()) {
+        return false;
+    }
+    static const char * part = getenv("GGML_CUDA_EXACT_PART");
+    return part == nullptr || (part[0] == 'm') == (moe || ggml_cuda_exact_in_id);
+}
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    if (ggml_cuda_exact_for(ids != nullptr)) {
+        return false;
+    }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row

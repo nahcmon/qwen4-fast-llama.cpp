@@ -1,5 +1,13 @@
 #pragma once
 
+// GGML_CUDA_EXACT=1: no integer-activation kernels (MMQ / MMVQ / few-row MMQ); every matmul dequantizes the weights and
+// runs a float GEMM. Slow; for reference logits only (set GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 with it).
+#include <cstdlib>
+static inline bool ggml_cuda_exact() {
+    static const bool exact = getenv("GGML_CUDA_EXACT") != nullptr;
+    return exact;
+}
+
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
@@ -1495,7 +1503,9 @@ struct ggml_backend_cuda_context {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
+            // GGML_CUDA_CUBLAS_PEDANTIC=1: IEEE F32 GEMMs (no TF32 tensor-core rounding of the inputs), for reference logits
+            static const bool pedantic = [] { const char * e = getenv("GGML_CUDA_CUBLAS_PEDANTIC"); return e != nullptr && atoi(e) != 0; }();
+            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], pedantic ? CUBLAS_PEDANTIC_MATH : CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
             if (cublas_workspace_sizes[device] == 0) {

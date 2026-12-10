@@ -2347,6 +2347,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
+bool ggml_cuda_exact_in_id = false; // inside the per-expert fallback of ggml_cuda_mul_mat_id
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -2513,7 +2515,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
+        ggml_cuda_exact_in_id = true;
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        ggml_cuda_exact_in_id = false;
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];

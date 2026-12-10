@@ -35,7 +35,9 @@
 #  - Requests that start with the same text (e.g. agents/subagents sharing a long system prompt) share it in the
 #    cache: it is stored once and not processed again (LLAMA_KV_FORK=0 turns this off).
 #  - Reasoning: the web UI's selector (Off / low / high / xhigh) and the API's reasoning_effort both work;
-#    "off" (or enable_thinking=false) answers directly. Default sampling is Qwen's: temp 0.6, top-p 0.95, top-k 20.
+#    "off" (or enable_thinking=false) answers directly. Sampling follows Qwen's model card: temp 1.0, top-p 0.95,
+#    top-k 20 with reasoning; temp 0.7, top-p 0.8, top-k 20, presence penalty 1.5 with reasoning off. A request that
+#    sets its own values keeps them.
 #  - Quality mode keeps the experts in system RAM and a 3.75-4.25 GB cache of the most used experts on the GPU.
 #    It needs the model on an SSD and ~25 GB of free RAM for the file cache. The first prompts after a start are
 #    slower (a long paste ~300-700 tok/s) while the experts they use are read from disk; after a few requests a
@@ -154,10 +156,12 @@ if ($Q8) {
 # half the memory. Quality keeps q8_0: there 4-bit KV costs more than the quant itself saves (KLD 0.0669 -> 0.0750)
 if (-not $Kv) { $Kv = if ($Mode -eq 'Fast') { 'q4_0' } else { 'q8_0' } }
 
+# the model card's sampling for answers without reasoning (the server applies it when a request turns reasoning off)
+$env:LLAMA_NOTHINK_SAMPLING = '{"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"presence_penalty":1.5}'
 $common = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', "$Parallel",
             '-ctk', $Kv, '-ctv', $Kv, '-lzm', 'on', '-ot', 'per_layer_token_embd=CPU',
             '--cache-ram', "$CacheRam", '--ctx-checkpoints', '2', '--alias', 'qwen4-35b-a3b',
-            '--temp', '0.6', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0', '-bs',
+            '--temp', '1.0', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0', '--presence-penalty', '0.0', '-bs',
             '--host', $(if ($LocalOnly) { '127.0.0.1' } else { '0.0.0.0' }), '--port', "$Port")
 if ($Parallel -gt 1) { $common += '-kvu' }   # one shared KV cache for all chats
 if ($Draft) {

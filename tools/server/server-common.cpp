@@ -1735,6 +1735,27 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("top_logprobs requires logprobs to be set to true");
     }
 
+    // sampling for answers without reasoning: some model cards recommend other sampling parameters when reasoning
+    // is off (Qwen4: temp 0.7, top-p 0.8, presence penalty 1.5). LLAMA_NOTHINK_SAMPLING holds them as a JSON object;
+    // they replace the server defaults for such a request, never a value the request sets itself
+    if (!inputs.enable_thinking) {
+        static const json nothink_sampling = [] {
+            const char * env = std::getenv("LLAMA_NOTHINK_SAMPLING");
+            json j;
+            try {
+                if (env) { j = json::parse(std::string(env)); }
+            } catch (const std::exception &) {
+                LOG_WRN("LLAMA_NOTHINK_SAMPLING is not valid JSON, ignored\n");
+            }
+            return j.is_object() ? j : json::object();
+        }();
+        for (const auto & item : nothink_sampling.items()) {
+            if (!body.contains(item.key())) {
+                llama_params[item.key()] = item.value();
+            }
+        }
+    }
+
     // Copy remaining properties to llama_params
     // This allows user to use llama.cpp-specific params like "mirostat", ... via OAI endpoint.
     // See "launch_slot_with_task()" for a complete list of params supported by llama.cpp
